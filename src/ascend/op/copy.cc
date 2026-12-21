@@ -404,6 +404,59 @@ BufferRegion GetL1ToL0SFSourceRegion(const AscendCopyNode &op,
 
 namespace {
 
+// In dense NZ storage [.., K/C0, M/16, 16, C0], adjacent K panels
+// start M * C0 elements apart, even when copying only part of M.
+AscendFractalLayoutInfo CheckNZCopyRegion(const Buffer &buf,
+                                          const Array<Range> &ranges,
+                                          const LayoutMap &layouts,
+                                          arith::Analyzer *analyzer) {
+  auto layout = FindLayoutForBuffer(layouts, buf);
+  AscendFractalLayoutInfo info;
+  TVM_FFI_CHECK(layout.defined() && IsAscendFractalLayout(layout.value()) &&
+                    TryExtractAscendFractalLayout(layout.value(), buf, &info) &&
+                    info.kind == AscendFractalKind::kMajorK,
+                ValueError)
+      << "NZ GM->L1 requires MajorK (NZ) layouts on both buffers";
+  // RewriteFp4ToFp4x2 converts NZ offsets to bytes only for native FP4
+  // storage. A byte-backed view would keep the offset in logical nibbles.
+  TVM_FFI_CHECK(!buf->dtype.is_float4_e2m1fn() ||
+                    GetBufferStorageDType(buf).is_float4_e2m1fn(),
+                ValueError)
+      << "NZ GM->L1 requires native FP4 storage for FP4 operands";
+
+  const int ndim = static_cast<int>(ranges.size());
+  PrimExpr stride = Integer(1);
+  for (int i = ndim - 1; i >= 0; --i) {
+    const Range &range = ranges[i];
+    TVM_FFI_CHECK(buf->strides.empty() ||
+                      analyzer->CanProveEqual(buf->strides[i], stride),
+                  ValueError)
+        << "NZ GM->L1 requires dense logical strides on " << buf->name;
+    stride = stride * buf->shape[i];
+    TVM_FFI_CHECK(
+        analyzer->CanProve(range->min >= 0) &&
+            analyzer->CanProve(range->min + range->extent <= buf->shape[i],
+                               arith::ProofStrength::kSymbolicBound),
+        ValueError)
+        << "NZ GM->L1 requires an in-bounds region on " << buf->name;
+    if (i < ndim - 2) {
+      TVM_FFI_CHECK(analyzer->CanProveEqual(range->extent, 1), ValueError)
+          << "NZ GM->L1 requires a single matrix per copy";
+      continue;
+    }
+    PrimExpr unit = i == ndim - 1 ? info.c0 : info.row_frac;
+    TVM_FFI_CHECK(analyzer->CanProveEqual(FloorMod(buf->shape[i], unit), 0) &&
+                      analyzer->CanProveEqual(FloorMod(range->min, unit), 0) &&
+                      analyzer->CanProveEqual(FloorMod(range->extent, unit), 0),
+                  ValueError)
+        << "NZ GM->L1 requires complete 16 x C0 fractals on " << buf->name;
+  }
+  TVM_FFI_CHECK(analyzer->CanProveEqual(FloorMod(buf->elem_offset, info.c0), 0),
+                ValueError)
+      << "NZ GM->L1 requires a 32-byte aligned buffer offset";
+  return info;
+}
+
 Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                   arith::Analyzer *analyzer, DMAPath dma_path) {
   auto I = [](int64_t v) { return make_const(DataType::Int(32), v); };
@@ -545,6 +598,39 @@ Stmt LowerDMACopy(const AscendCopyNode &op, const LowerArgs &T,
                      plan_src_stride_bytes});
       }
     }
+  } else if (dma_path == DMAPath::kGMToL1 && T.layout_map.count(op.src) &&
+             IsAscendFractalLayout(T.layout_map[op.src])) {
+    TVM_FFI_CHECK(!TargetIsPTO(T.target), ValueError)
+        << "PTO does not support prepacked NZ GM->L1 copies";
+    With<arith::ConstraintContext> nonempty_copy(analyzer, has_data);
+    TVM_FFI_CHECK(!op.transpose, ValueError)
+        << "NZ GM->L1 does not support transpose";
+    TVM_FFI_CHECK(op.src->dtype == op.dst->dtype &&
+                      op.src->dtype.lanes() == 1 &&
+                      (elem_bits == 8 || elem_bits == 16 || elem_bits == 32 ||
+                       op.src->dtype.is_float4_e2m1fn()),
+                  ValueError)
+        << "NZ GM->L1 requires matching 8/16/32-bit or packed FP4 dtypes";
+    auto src = CheckNZCopyRegion(op.src, src_range, T.layout_map, analyzer);
+    auto dst = CheckNZCopyRegion(op.dst, dst_range, T.layout_map, analyzer);
+    PrimExpr rows = src_region.modes[1].size;
+    PrimExpr cols = src_region.modes[0].size;
+    TVM_FFI_CHECK(analyzer->CanProve(rows <= dst_region.modes[1].size) &&
+                      analyzer->CanProve(cols <= dst_region.modes[0].size),
+                  ValueError)
+        << "NZ GM->L1 source region must fit the destination";
+
+    // One burst per C0 panel. LowerTileOp maps both logical origins
+    // through their layouts. The pointer spans include inter-panel gaps.
+    PrimExpr count = FloorDiv(cols, src.c0);
+    auto span = [&](PrimExpr pitch) {
+      return ((count - 1) * pitch + rows) * src.c0;
+    };
+    src_ptr = make_access_ptr(op.src, src_range, span(src.rows), 1);
+    dst_ptr = make_access_ptr(op.dst, dst_range, span(dst.rows), 2);
+    call = Call(DataType::Void(), ascend_copy_gm_to_cbuf_align(),
+                {dst_ptr, src_ptr, count, rows * 32, l2_cache_ctrl,
+                 cast(DataType::Int(64), src.rows) * 32, dst.rows * 32});
   } else if (dma_path == DMAPath::kGMToL1) {
     auto [src_layout, dst_region_layout] =
         NormalizeGMToL1Copy(op.src, src_range, op.dst, dst_range, analyzer);

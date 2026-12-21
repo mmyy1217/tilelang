@@ -188,6 +188,54 @@ def test_fixed_outer_axis_affects_the_pointer_but_not_the_l1_row_pitch():
     _equal([copy.args[1].args[2]], [group * 2000])
 
 
+@pytest.mark.parametrize("dtype,c0", [("float4_e2m1fn", 64), ("float8_e4m3fn", 32), ("bfloat16", 16), ("float32", 8)])
+def test_gm_to_l1_nz_panel_offsets_and_spans(dtype, c0):
+    src = tirx.decl_buffer((96, 4 * c0), dtype, name="src")
+    dst = tirx.decl_buffer((2, 64, 4 * c0), dtype, name="dst", scope="shared.l1")
+    after = _lower(
+        src,
+        dst,
+        _region(src, [32, 2 * c0], [32, c0]),
+        _region(dst, [1, 32, 2 * c0], [1, 16, 2 * c0]),
+        layouts={src: make_ascend_nz_layout(src), dst: make_ascend_nz_layout(dst)},
+    )
+    (copy,) = calls(after, "tl.ascend_copy_gm_to_cbuf_align")
+    dst_ptr, src_ptr = copy.args[:2]
+    _equal(src_ptr.args[2:4], [(96 + 32) * c0, (96 + 32) * c0])
+    _equal(dst_ptr.args[2:4], [(4 * 64 + 2 * 64 + 16) * c0, (64 + 32) * c0])
+    _equal(copy.args[2:], [2, 1024, 0, 3072, 2048])
+
+
+@pytest.mark.parametrize(
+    "case,error",
+    [
+        ("transpose", "transpose"),
+        ("major_mn", "MajorK"),
+        ("strided", "dense logical strides"),
+        ("dtype", "matching"),
+        ("bounds", "in-bounds"),
+        ("src_row", "complete 16 x C0"),
+        ("dst_col", "complete 16 x C0"),
+        ("width", "complete 16 x C0"),
+        ("oversized", "fit the destination"),
+    ],
+)
+def test_gm_to_l1_nz_rejects_incompatible_copies(case, error):
+    src = tirx.decl_buffer((64, 64), "float16", name="src", strides=(80, 1) if case == "strided" else None)
+    dst = tirx.decl_buffer((64, 64), "bfloat16" if case == "dtype" else "float16", name="dst", scope="shared.l1")
+    dst_layout = make_ascend_major_mn_layout(dst) if case == "major_mn" else make_ascend_nz_layout(dst)
+    src_row = {"src_row": 1, "bounds": 48}.get(case, 0)
+    with pytest.raises(ValueError, match=error):
+        _lower(
+            src,
+            dst,
+            _region(src, [32, 31 if case == "width" else 32], [src_row, 0]),
+            _region(dst, [16 if case == "oversized" else 32, 32], [0, 1 if case == "dst_col" else 0]),
+            layouts={src: make_ascend_nz_layout(src), dst: dst_layout},
+            transpose=case == "transpose",
+        )
+
+
 @pytest.mark.parametrize("case", ["grouped", "tail"])
 def test_fix_uses_destination_extent_and_preserves_source_pitch(case):
     rows = 16 if case == "grouped" else 128

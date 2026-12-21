@@ -259,6 +259,13 @@ def copy(  # noqa: A001
     lowers the copy (GM↔L1 L2 cache control, ND/NZ transpose, MTE pad handling,
     Cube unit-flag control for the following MAD, sub-block routing).
 
+    For prepacked GM weights, annotate the logical source with
+    ``make_ascend_nz_layout``. An NZ-to-NZ GM-to-L1 copy preserves the
+    physical order and uses each buffer's full row count as its panel pitch.
+    Copy one matrix at a time with complete 16-by-C0 fractals, dense logical
+    strides, matching dtypes and no transpose. C0 spans 32 bytes. FP4
+    requires native FP4 storage. This path is unavailable on PTO.
+
     A UB-to-UB copy from a dense source into a destination annotated with
     ``make_ascend_compact_nz_layout`` lowers to the ND-to-NZ scatter. The
     destination allocation includes any desired padding rows, and the copied

@@ -420,6 +420,11 @@ TIR_DEFINE_TL_BUILTIN(ascend_copy_gm_to_cbuf)
     .set_attr<TCallEffectKind>("TCallEffectKind",
                                Integer(CallEffectKind::kOpaque));
 
+TIR_DEFINE_TL_BUILTIN(ascend_copy_gm_to_cbuf_align)
+    .set_num_inputs(7)
+    .set_attr<TCallEffectKind>("TCallEffectKind",
+                               Integer(CallEffectKind::kOpaque));
+
 TIR_DEFINE_TL_BUILTIN(ascend_fill_l1)
     .set_num_inputs(7)
     .set_attr<TCallEffectKind>("TCallEffectKind",

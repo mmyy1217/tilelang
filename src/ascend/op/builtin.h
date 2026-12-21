@@ -315,6 +315,16 @@ TVM_DLL const Op &ascend_copy_ubuf_to_gm();
 TVM_DLL const Op &ascend_copy_gm_to_cbuf();
 
 /*!
+ * \brief Copy prepacked GM data to L1 without layout conversion.
+ *
+ * ascend_copy_gm_to_cbuf_align(dst, src, burst_count, burst_bytes,
+ *                             l2_cache_ctrl, src_stride, dst_stride)
+ *
+ * Both strides are byte distances between consecutive burst starts.
+ */
+TVM_DLL const Op &ascend_copy_gm_to_cbuf_align();
+
+/*!
  * \brief Fill an L1 (CBuf) NZ matrix region with a scalar value.
  *
  * ascend_fill_l1(dst, byte_offset, raw_value, repeat_times, block_num,

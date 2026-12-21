@@ -1780,6 +1780,20 @@ bool CodeGenTileLangAscend::EmitAscendMemoryCall_(const CallNode *op) {
     EmitUbufToGmCopy_(op);
   } else if (op->op.same_as(tl::ascend_copy_gm_to_cbuf())) {
     EmitGmToL1Copy_(op);
+  } else if (op->op.same_as(tl::ascend_copy_gm_to_cbuf_align())) {
+    ICHECK_EQ(op->args.size(), 7);
+    // ALIGN_V2 with no padding or data selection. All lengths are bytes.
+    EmitCApiCall_("asc_copy_gm2l1_align",
+                  {{op->args[0], "(__cbuf__ uint8_t*)(", ")"},
+                   {op->args[1], "(__gm__ uint8_t*)(", ")"},
+                   {op->args[2]},
+                   {op->args[3]},
+                   {Integer(0)},
+                   {Integer(0)},
+                   {const_false()},
+                   {op->args[4], "static_cast<asc_load_l2_cache_mode>(", ")"},
+                   {op->args[5]},
+                   {op->args[6]}});
   } else if (op->op.same_as(tl::ascend_fill_l1())) {
     EmitFillL1_(op);
   } else if (op->op.same_as(tl::ascend_load_cbuf_to_ca()) ||
